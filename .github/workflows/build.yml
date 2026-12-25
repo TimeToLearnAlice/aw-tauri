@@ -1,7 +1,7 @@
 name: Build
 on:
   push:
-    branches: [ master ]
+    branches: [ ci/with-405 ]
   pull_request:
     branches: [ master ]
     types: [ opened, synchronize, reopened, ready_for_review ]
@@ -60,7 +60,7 @@ jobs:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJson(github.event_name == 'pull_request' &&
+          ${{ fromJson(github.event_name == 'push' &&
             '[{"platform":"macos-latest"},{"platform":"ubuntu-22.04"},{"platform":"windows-latest"}]' ||
             '[{"platform":"macos-latest"},{"platform":"ubuntu-22.04"},{"platform":"ubuntu-22.04-arm"},{"platform":"windows-latest"},{"platform":"windows-11-arm","args":"--target aarch64-pc-windows-msvc --bundles msi"}]') }}
     runs-on: ${{ matrix.platform }}

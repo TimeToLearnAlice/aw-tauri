@@ -53,6 +53,10 @@ fn set_cached(registered: bool) {
     *REGISTERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(registered);
 }
 
+fn cached() -> Option<bool> {
+    *REGISTERED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Forget the cached state so the next read goes back to the OS.
 fn clear_cached() {
     *REGISTERED.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -73,8 +77,7 @@ pub fn is_registered(app: &AppHandle) -> Result<bool, String> {
 
 /// Like [`is_registered`], but answers from the cache when the OS has already been queried.
 fn is_registered_cached(app: &AppHandle) -> Result<bool, String> {
-    let cached = *REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
-    match cached {
+    match cached() {
         Some(registered) => Ok(registered),
         None => is_registered(app),
     }
@@ -239,11 +242,16 @@ pub fn sync_at_startup(app: &AppHandle, sync: fn(&AppHandle)) {
     std::thread::spawn(move || {
         sync(&app);
         // Still in this thread: a failed sync leaves no cached state, so this may wait again.
-        let registered = is_registered_cached(&app);
-        STARTUP_SYNC_PENDING.store(false, Ordering::SeqCst);
-        match registered {
-            Ok(registered) => sync_menu_item(registered),
-            Err(e) => warn!("{e}"),
+        if let Err(e) = is_registered_cached(&app) {
+            warn!("{e}");
+        }
+        // Clicks are handled on the main thread too, so none can come between these two.
+        let finish = || {
+            STARTUP_SYNC_PENDING.store(false, Ordering::SeqCst);
+            sync_menu_item_from_cache();
+        };
+        if let Err(e) = app.run_on_main_thread(finish) {
+            warn!("Failed to finish the autostart sync: {e}");
         }
     });
 }
@@ -715,19 +723,25 @@ pub fn build_menu_item(app: &AppHandle) -> CheckMenuItem<Wry> {
     *MENU_ITEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(item.clone());
     // The sync may have ended meanwhile and updated the previous item, not this one.
     if pending && !startup_sync_pending() {
-        if let Some(registered) = *REGISTERED.lock().unwrap_or_else(|e| e.into_inner()) {
-            sync_menu_item(registered);
+        if let Err(e) = app.run_on_main_thread(sync_menu_item_from_cache) {
+            warn!("Failed to update the autostart tray checkmark: {e}");
         }
     }
     item
 }
 
+/// Points the tray checkmark at the last known OS state. Main thread only.
+fn sync_menu_item_from_cache() {
+    if let Some(registered) = cached() {
+        sync_menu_item(registered);
+    }
+}
+
 /// Points the tray checkmark at `checked`, if the tray menu has been built.
+/// Main thread only: elsewhere `set_checked` would wait for the main thread
+/// while holding a lock the main thread may want.
 pub fn sync_menu_item(checked: bool) {
-    // Release the lock first: off the main thread, `set_checked` waits for the
-    // main thread, which may itself be waiting for this lock.
-    let item = MENU_ITEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(item) = item {
+    if let Some(item) = MENU_ITEM.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if let Err(e) = item.set_checked(checked) {
             warn!("Failed to update the autostart tray checkmark: {e}");
         }

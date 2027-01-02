@@ -2085,9 +2085,13 @@ pub fn run() {
                     tauri::async_runtime::spawn(run_server(server_state, aw_config, bound_tx));
                 let listen_wait = wait_for_listening(&bound_rx, LISTEN_TIMEOUT);
                 match listen_wait {
-                    ListenWait::Listening => autostart::sync_from_config(app.handle()),
+                    ListenWait::Listening => {
+                        autostart::sync_at_startup(app.handle(), autostart::sync_from_config)
+                    }
                     ListenWait::Failed => {}
-                    ListenWait::TimedOut => autostart::refresh_if_registered(app.handle()),
+                    ListenWait::TimedOut => {
+                        autostart::sync_at_startup(app.handle(), autostart::refresh_if_registered)
+                    }
                 }
                 // Create main window programmatically to attach initialization script.
                 // The script intercepts clicks on external links and opens them in the system

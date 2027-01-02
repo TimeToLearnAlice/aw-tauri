@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use log::{error, info, warn};
@@ -35,6 +36,18 @@ pub(crate) static PERSIST_LOCK: Mutex<()> = Mutex::new(());
 /// AppleScript launcher runs `osascript` against System Events), and the tray menu is rebuilt
 /// several times during startup, so menu rebuilds read this instead.
 static REGISTERED: Mutex<Option<bool>> = Mutex::new(None);
+
+/// True while the startup sync runs in its own thread (see [`sync_at_startup`]).
+/// Until it is done, nothing else may ask the OS: on macOS each query can wait
+/// minutes for the user to answer a permission question.
+static STARTUP_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+
+const STARTUP_SYNC_PENDING_MESSAGE: &str = "ActivityWatch is still waiting for macOS. If macOS \
+    asks whether ActivityWatch may control \"System Events\", answer that first, then try again.";
+
+fn startup_sync_pending() -> bool {
+    STARTUP_SYNC_PENDING.load(Ordering::SeqCst)
+}
 
 fn set_cached(registered: bool) {
     *REGISTERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(registered);
@@ -72,6 +85,9 @@ fn is_registered_cached(app: &AppHandle) -> Result<bool, String> {
 /// Returns the state as read back from the OS. Errors leave config and OS
 /// agreeing on the *previous* value rather than a half-applied one.
 pub fn set_enabled(app: &AppHandle, enabled: bool) -> Result<bool, String> {
+    if startup_sync_pending() {
+        return Err(STARTUP_SYNC_PENDING_MESSAGE.to_string());
+    }
     let manager = app.autolaunch();
     let previous = is_registered(app)?;
 
@@ -205,6 +221,31 @@ fn finish_first_run(config_path: &Path) {
         }
         _ => {}
     }
+}
+
+/// Runs `sync` ([`sync_from_config`] or [`refresh_if_registered`]) during startup.
+///
+/// On macOS the login items are read and written through System Events. The
+/// first time, macOS asks the user whether the app may do that, and each call
+/// waits up to two minutes for the answer. The watchers start after this, so
+/// there it runs in its own thread and recording does not wait for the user.
+pub fn sync_at_startup(app: &AppHandle, sync: fn(&AppHandle)) {
+    if !cfg!(target_os = "macos") {
+        sync(app);
+        return;
+    }
+    STARTUP_SYNC_PENDING.store(true, Ordering::SeqCst);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        sync(&app);
+        // Still in this thread: a failed sync leaves no cached state, so this may wait again.
+        let registered = is_registered_cached(&app);
+        STARTUP_SYNC_PENDING.store(false, Ordering::SeqCst);
+        match registered {
+            Ok(registered) => sync_menu_item(registered),
+            Err(e) => warn!("{e}"),
+        }
+    });
 }
 
 /// Reconciles the autostart state at application startup.
@@ -659,19 +700,34 @@ fn migrate_legacy_windows_run_value(
 
 /// Builds the tray "Start at login" item, checked to match the current OS state.
 pub fn build_menu_item(app: &AppHandle) -> CheckMenuItem<Wry> {
-    let checked = is_registered_cached(app).unwrap_or_else(|e| {
-        warn!("{e}; falling back to the configured value for the tray checkmark");
+    // While the startup sync waits for the OS, show the configured value.
+    let pending = startup_sync_pending();
+    let checked = if pending {
         get_config().autostart.enabled
-    });
+    } else {
+        is_registered_cached(app).unwrap_or_else(|e| {
+            warn!("{e}; falling back to the configured value for the tray checkmark");
+            get_config().autostart.enabled
+        })
+    };
     let item = CheckMenuItem::with_id(app, MENU_ID, "Start at login", true, checked, None::<&str>)
         .expect("Failed to create autostart menu item");
     *MENU_ITEM.lock().unwrap_or_else(|e| e.into_inner()) = Some(item.clone());
+    // The sync may have ended meanwhile and updated the previous item, not this one.
+    if pending && !startup_sync_pending() {
+        if let Some(registered) = *REGISTERED.lock().unwrap_or_else(|e| e.into_inner()) {
+            sync_menu_item(registered);
+        }
+    }
     item
 }
 
 /// Points the tray checkmark at `checked`, if the tray menu has been built.
 pub fn sync_menu_item(checked: bool) {
-    if let Some(item) = MENU_ITEM.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    // Release the lock first: off the main thread, `set_checked` waits for the
+    // main thread, which may itself be waiting for this lock.
+    let item = MENU_ITEM.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(item) = item {
         if let Err(e) = item.set_checked(checked) {
             warn!("Failed to update the autostart tray checkmark: {e}");
         }
@@ -697,6 +753,12 @@ fn revert_menu_item() {
 /// The new value is derived from the OS state rather than from the check item,
 /// since the item has already flipped itself by the time this runs.
 pub fn handle_menu_click(app: &AppHandle) {
+    // Asking the OS here would freeze the tray until the user has answered.
+    if startup_sync_pending() {
+        revert_menu_item();
+        report_failure(app, STARTUP_SYNC_PENDING_MESSAGE);
+        return;
+    }
     let desired = match is_registered(app) {
         Ok(current) => !current,
         Err(e) => {

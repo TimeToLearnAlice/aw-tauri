@@ -83,6 +83,15 @@ fn is_registered_cached(app: &AppHandle) -> Result<bool, String> {
     }
 }
 
+/// The state for the settings page: from the OS, or the configured one while the
+/// startup sync still waits for the OS. Asking too would freeze the main thread.
+pub fn state_for_settings(app: &AppHandle) -> Result<bool, String> {
+    if startup_sync_pending() {
+        return Ok(get_config().autostart.enabled);
+    }
+    is_registered(app)
+}
+
 /// Registers or unregisters the app for autostart and persists the choice.
 ///
 /// Returns the state as read back from the OS. Errors leave config and OS

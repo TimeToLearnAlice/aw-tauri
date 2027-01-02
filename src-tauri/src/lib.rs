@@ -1935,10 +1935,10 @@ fn close_update_progress(app: AppHandle) {
     updater_ui::close_progress_window(&app);
 }
 
-/// Whether the app is registered to start at login, according to the OS.
+/// Whether the app is registered to start at login (see [`autostart::state_for_settings`]).
 #[tauri::command]
 fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
-    autostart::is_registered(&app)
+    autostart::state_for_settings(&app)
 }
 
 /// Registers or unregisters the app for autostart and persists the choice to

@@ -1,4 +1,6 @@
-//! Windows toast identity for builds that have no installer shortcut.
+//! Who a notification comes from, on Windows and macOS.
+//!
+//! macOS: `set_macos_sender`. Windows, for builds that have no installer shortcut:
 //!
 //! Windows drops a toast silently unless its sender has an AppUserModelID. The
 //! installer's Start Menu shortcut carries `net.activitywatch.tauri`; the
@@ -15,6 +17,44 @@ const DISPLAY_NAME: &str = "ActivityWatch";
 #[cfg_attr(not(windows), allow(dead_code))]
 fn registry_path() -> String {
     format!(r"Software\Classes\AppUserModelId\{APP_USER_MODEL_ID}")
+}
+
+/// Send notifications as the app we run from, before the notification plugin sets
+/// `identifier` from tauri.conf.json: the sender can only be set once, and no installed
+/// Mac app has that id (ActivityWatch.app is `net.activitywatch.ActivityWatch`). macOS
+/// then files our notifications under Terminal.
+///
+/// It also keeps notify-rust from resolving a sender itself, by an AppleScript lookup for
+/// an app named "use_default" that can spin at full CPU and freeze the tray.
+#[cfg(target_os = "macos")]
+pub fn set_macos_sender() {
+    let id = std::env::current_exe()
+        .and_then(|exe| exe.canonicalize())
+        .ok()
+        .and_then(|exe| macos_bundle_identifier(containing_app(&exe)?))
+        .unwrap_or_else(|| APP_USER_MODEL_ID.to_string());
+    if let Err(e) = notify_rust::set_application(&id) {
+        log::warn!("Failed to set notification sender to {id}: {e}");
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn containing_app(exe: &std::path::Path) -> Option<&std::path::Path> {
+    exe.ancestors()
+        .filter(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+        .last()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bundle_identifier(app: &std::path::Path) -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/defaults")
+        .arg("read")
+        .arg(app.join("Contents/Info"))
+        .arg("CFBundleIdentifier")
+        .output()
+        .ok()?;
+    let id = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (output.status.success() && !id.is_empty()).then_some(id)
 }
 
 /// Registers the toast identity unless a `DisplayName` is already set, so a
@@ -47,6 +87,16 @@ pub fn ensure_registered() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_app_it_runs_from() {
+        let app = |exe: &str| containing_app(std::path::Path::new(exe)).map(|app| app.to_owned());
+        assert_eq!(
+            app("/Applications/ActivityWatch.app/Contents/MacOS/aw-tauri"),
+            Some("/Applications/ActivityWatch.app".into())
+        );
+        assert_eq!(app("/Users/me/aw-tauri/target/release/aw-tauri"), None);
+    }
 
     /// The installer shortcut's AppUserModelID is the `identifier` in
     /// tauri.conf.json, so the portable registration must use the same value.

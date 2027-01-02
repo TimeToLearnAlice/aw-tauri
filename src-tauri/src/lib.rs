@@ -1981,6 +1981,8 @@ pub fn run() {
     // them silently. Daemon and mini mode start aw-notify too, and return before the
     // Tauri setup below, so register here rather than in `.setup()`.
     toast_identity::ensure_registered();
+    #[cfg(target_os = "macos")]
+    toast_identity::set_macos_sender();
 
     if cli_args.daemon {
         DAEMON_MODE.set(true).expect("DAEMON_MODE already set");

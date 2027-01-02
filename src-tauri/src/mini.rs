@@ -19,10 +19,6 @@ use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
 };
 
-/// Matches `identifier` in tauri.conf.json.
-#[cfg(target_os = "macos")]
-const MACOS_BUNDLE_ID: &str = "net.activitywatch.tauri";
-
 enum MiniEvent {
     Menu(MenuEvent),
     Manager(manager::ManagerEvent),
@@ -48,14 +44,6 @@ impl MiniEvent {
 
 pub fn run() {
     let cli_args = crate::get_cli_args();
-
-    // Pick the notification sender up front. Otherwise notify-rust resolves one on the first
-    // notification by running an AppleScript lookup for an app named "use_default", on the main
-    // thread, which can spin at full CPU indefinitely and freeze the tray.
-    #[cfg(target_os = "macos")]
-    if let Err(e) = notify_rust::set_application(MACOS_BUNDLE_ID) {
-        warn!("Failed to set notification sender to {MACOS_BUNDLE_ID}: {e}");
-    }
 
     let user_config = crate::get_config();
 
